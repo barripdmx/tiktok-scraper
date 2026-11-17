@@ -24,7 +24,7 @@ data/{proyecto}/
 ## Scripts
 | Carpeta | Contenido |
 |---|---|
-| `src/scrapers/` | `1-guardar_sesion`, `1_tiktok_scraper_user`, `2_tiktok_scraper_hastag_api`, `2_tiktok_scraper_comentarios_api` (los usados por el menú); el resto son versiones antiguas |
+| `src/scrapers/` | `1-guardar_sesion`, `1_tiktok_scraper_user`, `2_tiktok_scraper_hastag_api`, `2_tiktok_scraper_comentarios_api`, `2_tiktok_scraper_musica_api` (vídeos que usan una canción; guarda en `data/musica_<music_id>/`) (los usados por el menú); el resto son versiones antiguas |
 | `src/analysis/` | `analitica_publicaciones`, `analitica_comentarios` (nubes; NO calcula sentimiento), `analizar_sentimiento` (IA) |
 | `src/utils/` | `enriquecer_csv_fechas_creacion` (edad de cuentas), `tiktok_utils` |
 | `src/visualization/` | `generar_informe_html`, `grafica_multidimensional`, `graficas_patrones_cuentas`, `crear_gexf` |
@@ -34,6 +34,7 @@ data/{proyecto}/
 Tests: `pytest tests/` (deben pasar todos antes de subir).
 
 ## Convenciones y trampas conocidas
+- **Canción/sonido**: la API `/api/music/item_list/` devuelve cuerpo vacío si se llama a mano (parámetros firmados); el scraper lee las respuestas de la propia página mientras hace scroll. El listado trae menos campos que la página del vídeo (p. ej. `pais_creacion` vacío).
 - **Hashtag/búsqueda**: los términos se separan **solo por coma**; `save_results` fusiona por `video_id` (una recaptura nunca pierde vídeos). Comentarios: `append_csv` + checkpoint por `video_id`.
 - **Fechas**: el CSV de comentarios usa ISO `%Y-%m-%d %H:%M:%S`; el de vídeos `%d-%m-%Y %H:%M:%S`. Parsear cada uno con su `format=` explícito (un `dayfirst=True` global corrompe datos).
 - **`input()` / diálogos Tk**: siempre bajo `if sys.stdin.isatty()` (el menú lanza los scripts en segundo plano). Al lanzar scripts desde la herramienta Bash, redirigir stdin desde un fichero vacío real (no `/dev/null` ni `0<&-`).

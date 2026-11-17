@@ -31,6 +31,7 @@ basta con declarar un dict nuevo.
 """
 
 import os
+import re
 import csv
 import sys
 import json
@@ -176,6 +177,22 @@ ACTIONS = [
               hint="Sin #. Varios términos separados por coma; coincidencia literal exacta."),
             F("--desde", "Publicados desde", "dd-mm-aaaa", kind="date"),
             F("--hasta", "Publicados hasta", "dd-mm-aaaa", kind="date"),
+        ],
+    ),
+    dict(
+        id="musica", group="captura", icon="🎵", label="Canción o sonido",
+        script="src/scrapers/2_tiktok_scraper_musica_api.py",
+        requires=[], produces="videos", arg_key=None, project_rule="musica",
+        help="Captura los vídeos que usan una canción o sonido. Abre la página del sonido y hace scroll "
+             "hasta que no salen más; los resultados se suman a capturas anteriores de esa canción.",
+        inputs=[
+            F("--musica", "Canción (URL o music_id)", "https://www.tiktok.com/music/titulo-7027380667436517377", required=True,
+              hint="Pega la URL de la página del sonido o solo el número final (music_id). "
+                   "El music_id sale en la columna music_id de cualquier CSV de publicaciones."),
+            F("--desde", "Publicados desde", "dd-mm-aaaa", kind="date"),
+            F("--hasta", "Publicados hasta", "dd-mm-aaaa", kind="date"),
+            F("--max-videos", "Máximo de vídeos", "0", kind="nonnegative",
+              hint="Vacío o 0: hasta el final. Una canción popular puede tener miles de vídeos y tardar bastante."),
         ],
     ),
     dict(
@@ -968,6 +985,10 @@ class MenuApp(ctk.CTk):
                 return "user_" + account_name(store.get("--user", ""))
             except ValueError:
                 return None
+
+        if rule == "musica":
+            m = re.search(r"(\d{6,})$", store.get("--musica", "").strip().split("?")[0].rstrip("/"))
+            return f"musica_{m.group(1)}" if m else None
 
         if rule == "terms":
             crudo = store.get("--query", "").strip()
