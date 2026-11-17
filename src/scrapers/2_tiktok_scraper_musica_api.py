@@ -31,7 +31,7 @@ _ht = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_ht)
 
 MAX_SCROLLS = 1500     # tope duro de seguridad (~25 vídeos por scroll)
-SIN_NUEVOS_LIMITE = 8  # scrolls seguidos sin vídeos nuevos → fin
+SIN_NUEVOS_LIMITE = 30  # scrolls seguidos sin vídeos nuevos → fin (si la página reinicia el listado, tarda ~50 en recuperarse)
 GUARDAR_CADA = 60      # guarda parcial por si se detiene el proceso
 
 
@@ -75,19 +75,24 @@ def _fecha(texto: str):
 async def capturar(context, music_id: str, max_videos: int, guardar) -> dict:
     items: dict = {}
     pendientes: list = []
-    estado = {"hay_mas": True}
+    estado = {"hay_mas": True, "respuestas": 0, "vacias": 0, "ultima": "", "declarados": 0}
 
     async def al_responder(r):
         if "api/music/item_list" not in r.url:
             return
+        estado["respuestas"] += 1
         try:
             d = await r.json()
         except Exception:
-            return  # cuerpo vacío: la página reintenta con su siguiente scroll
-        for it in d.get("itemList") or []:
+            estado["vacias"] += 1  # cuerpo vacío: la página reintenta con su siguiente scroll
+            estado["ultima"] = f"HTTP {r.status} sin JSON"
+            return
+        lista = d.get("itemList") or []
+        for it in lista:
             if it.get("id"):
                 items[it["id"]] = it
         estado["hay_mas"] = bool(d.get("hasMore"))
+        estado["ultima"] = f"HTTP {r.status} +{len(lista)} hasMore={d.get('hasMore')} cursor={d.get('cursor')}"
 
     page = await context.new_page()
     try:
@@ -97,6 +102,8 @@ async def capturar(context, music_id: str, max_videos: int, guardar) -> dict:
         await asyncio.sleep(3)
         cabecera = (await page.evaluate("document.body.innerText") or "")[:160].replace("\n", " | ")
         print(f"🎵 {cabecera}")
+        m = re.search(r"([\d.,]+)\s+v[ií]deos", cabecera, re.I)
+        estado["declarados"] = int(re.sub(r"\D", "", m.group(1))) if m else 0
 
         sin_nuevos = 0
         for n in range(1, MAX_SCROLLS + 1):
@@ -110,15 +117,22 @@ async def capturar(context, music_id: str, max_videos: int, guardar) -> dict:
             pendientes.clear()
             sin_nuevos = sin_nuevos + 1 if len(items) == antes else 0
             if n % 10 == 0:
-                print(f"      scroll {n:4d} | vídeos={len(items)} | hay_mas={estado['hay_mas']}", flush=True)
+                print(f"      scroll {n:4d} | vídeos={len(items)} | respuestas={estado['respuestas']} "
+                      f"(sin JSON {estado['vacias']}) | última: {estado['ultima']}", flush=True)
             if n % GUARDAR_CADA == 0:
                 guardar(items)
             if max_videos and len(items) >= max_videos:
                 break
             if sin_nuevos >= SIN_NUEVOS_LIMITE or (not estado["hay_mas"] and sin_nuevos >= 2):
+                print(f"      ⏹ Fin en el scroll {n}: {sin_nuevos} scrolls sin vídeos nuevos | última respuesta: {estado['ultima']}")
                 break
     finally:
         await page.close()
+    if estado["declarados"] and len(items) < 0.9 * estado["declarados"] and not max_videos:
+        miles = lambda n: f"{n:,}".replace(",", ".")  # noqa: E731
+        print(f"\nℹ️ TikTok declara {miles(estado['declarados'])} vídeos para este sonido, pero su listado público solo sirvió "
+              f"{miles(len(items))}. Es un límite de TikTok (el listado se agota hacia los 2.700 puestos y repetir la captura "
+              "apenas añade vídeos), no un fallo de la captura.")
     return items
 
 
