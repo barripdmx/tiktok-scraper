@@ -74,7 +74,7 @@ def _fecha(texto: str):
 
 async def capturar(context, music_id: str, max_videos: int, guardar) -> dict:
     items: dict = {}
-    pendientes: list = []
+    pendientes: set = set()
     estado = {"hay_mas": True, "respuestas": 0, "vacias": 0, "ultima": "", "declarados": 0}
 
     async def al_responder(r):
@@ -96,7 +96,12 @@ async def capturar(context, music_id: str, max_videos: int, guardar) -> dict:
 
     page = await context.new_page()
     try:
-        page.on("response", lambda r: pendientes.append(asyncio.ensure_future(al_responder(r))))
+        def al_llegar(r):
+            t = asyncio.ensure_future(al_responder(r))
+            pendientes.add(t)
+            t.add_done_callback(pendientes.discard)
+
+        page.on("response", al_llegar)
         await page.goto(f"https://www.tiktok.com/music/x-{music_id}", timeout=60000, wait_until="domcontentloaded")
         await accept_cookies_banner(page)
         await asyncio.sleep(3)
@@ -113,8 +118,7 @@ async def capturar(context, music_id: str, max_videos: int, guardar) -> dict:
                 " if (a.length) a[a.length - 1].scrollIntoView(); window.scrollTo(0, document.body.scrollHeight); })()")
             await page.mouse.wheel(0, 3000)
             await asyncio.sleep(random.uniform(1.8, 2.6))
-            await asyncio.gather(*pendientes, return_exceptions=True)
-            pendientes.clear()
+            await asyncio.gather(*list(pendientes), return_exceptions=True)
             sin_nuevos = sin_nuevos + 1 if len(items) == antes else 0
             if n % 10 == 0:
                 print(f"      scroll {n:4d} | vídeos={len(items)} | respuestas={estado['respuestas']} "
@@ -126,13 +130,15 @@ async def capturar(context, music_id: str, max_videos: int, guardar) -> dict:
             if sin_nuevos >= SIN_NUEVOS_LIMITE or (not estado["hay_mas"] and sin_nuevos >= 2):
                 print(f"      ⏹ Fin en el scroll {n}: {sin_nuevos} scrolls sin vídeos nuevos | última respuesta: {estado['ultima']}")
                 break
+        await asyncio.sleep(1.5)  # respuestas que lleguen justo al terminar
+        await asyncio.gather(*list(pendientes), return_exceptions=True)
     finally:
         await page.close()
     if estado["declarados"] and len(items) < 0.9 * estado["declarados"] and not max_videos:
         miles = lambda n: f"{n:,}".replace(",", ".")  # noqa: E731
         print(f"\nℹ️ TikTok declara {miles(estado['declarados'])} vídeos para este sonido, pero su listado público solo sirvió "
-              f"{miles(len(items))}. Es un límite de TikTok (el listado se agota hacia los 2.700 puestos y repetir la captura "
-              "apenas añade vídeos), no un fallo de la captura.")
+              f"{miles(len(items))}. Lo más probable es un límite de TikTok: el listado va "
+              "ordenado por popularidad, se agota hacia los 2.000-2.900 puestos y repetir la captura apenas añade vídeos.")
     return items
 
 
