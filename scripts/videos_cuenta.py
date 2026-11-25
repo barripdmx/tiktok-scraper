@@ -55,7 +55,11 @@ async def main(usuarios):
     async with async_playwright() as pw:
         ctx = await ensure_context(pw, PROFILE_DIR, resolve_cookies_path(str(ROOT)), False, False)
         for u in usuarios:
-            res[u] = await capturar(ctx, u)
+            try:
+                res[u] = await capturar(ctx, u)
+            except Exception as e:  # una cuenta que falla no pierde las demás
+                print(f"@{u}: error de captura ({str(e)[:60]})")
+                continue
             print(f"@{u}: {len(res[u])} vídeos")
         await ctx.close()
     SALIDA.mkdir(parents=True, exist_ok=True)
