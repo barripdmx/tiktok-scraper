@@ -22,12 +22,14 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'u
 
 from tiktok_utils import (
     get_date_from_id, get_date_from_video_id,
-    is_in_date_range, is_likely_in_date_range,
+    is_in_date_range, is_likely_in_date_range, id_posible_en_rango, cli_value,
     extract_video_id_from_url, is_valid_video_url, parse_count,
     human_scroll, accept_cookies_banner, handle_verification,
     load_cookies, save_cookies, ensure_context as _ensure_context_base,
     resolve_cookies_path,
     ask_or_arg,
+    metadatos_ampliados, COLUMNAS_AMPLIADAS,
+    leer_filas_previas, fusionar_filas_video, escribir_atomico,
 )
 
 try:
@@ -74,9 +76,24 @@ async def ensure_context(pw):
 
 
 # ------------------- RECOLECCIÓN DE VIDEOS DEL USUARIO -------------------
-async def collect_user_videos(context, username: str, max_scroll: int = MAX_SCROLL):
+def ya_pasado_inicio(urls_en_orden, start_dt, margen: int = 14, n: int = 20) -> bool:
+    """True si los últimos `n` vídeos de la cuadrícula son todos anteriores al inicio (menos el margen).
+
+    La cuadrícula va de más nuevo a más antiguo; los fijados arriba son antiguos pero quedan al principio de la
+    lista, así que mirar solo los últimos `n` evita pararse por ellos. Usa la misma regla que el filtro previo.
     """
-    Recolecta todas las URLs de videos de un perfil de usuario.
+    if not start_dt or len(urls_en_orden) < n:
+        return False
+    return all(not id_posible_en_rango(extract_video_id_from_url(u), start_dt, None, margen) for u in urls_en_orden[-n:])
+
+
+async def collect_user_videos(context, username: str, max_scroll: int = MAX_SCROLL,
+                              start_dt=None, margen: int = 14, fechas: dict | None = None):
+    """
+    Recolecta las URLs de videos de un perfil de usuario.
+
+    Si se da `start_dt`, el scroll se detiene al pasar de esa fecha. Si se da `fechas`, se rellena con
+    {video_id: fecha real de publicación (createTime)} leída de las respuestas de la propia página.
     """
     def _parse_unix_dt(raw_ts):
         try:
@@ -101,7 +118,21 @@ async def collect_user_videos(context, username: str, max_scroll: int = MAX_SCRO
             return None
 
     page = await context.new_page()
-    
+
+    async def _al_responder(r):
+        if fechas is None or "api/post/item_list" not in r.url:
+            return
+        try:
+            d = await r.json()
+        except Exception:
+            return
+        for it in d.get("itemList") or []:
+            dt = _parse_unix_dt(it.get("createTime"))
+            if it.get("id") and dt:
+                fechas[str(it["id"])] = dt
+
+    page.on("response", lambda r: asyncio.ensure_future(_al_responder(r)))
+
     # Limpiar username
     username = username.strip().lstrip("@")
     profile_url = f"https://www.tiktok.com/@{username}"
@@ -182,9 +213,31 @@ async def collect_user_videos(context, username: str, max_scroll: int = MAX_SCRO
             await asyncio.sleep(1)
     except:
         pass
-    
-    # Recolectar URLs de videos
-    video_urls = set()
+
+    # La cuadrícula puede cargarse varios segundos después de los datos del perfil.
+    # Esperar a sus enlaces evita terminar los scrolls antes de que aparezcan.
+    # Si no aparece (a veces no carga a la primera), se recarga y se reintenta una vez antes de rendirse.
+    for intento in (1, 2):
+        try:
+            await page.wait_for_selector(
+                f'a[href*="/@{username}/video/" i]', timeout=25000
+            )
+            break
+        except Exception:
+            print("⚠️ La cuadrícula no cargó enlaces de vídeo dentro del tiempo de espera")
+            if intento == 1 and user_info.get("video_count", 1):
+                print("🔄 Recargando el perfil para reintentar...")
+                try:
+                    await page.reload(timeout=60000)
+                    await accept_cookies_banner(page)
+                    await handle_verification(page, 30)
+                except Exception as e:
+                    print(f"⚠️ No se pudo recargar: {str(e)[:60]}")
+            else:
+                break
+
+    # Recolectar URLs de videos (dict como conjunto ordenado: el orden es el de la cuadrícula)
+    video_urls = {}
     prev_count, no_new = 0, 0
     
     print(f"\n📜 Haciendo scroll para recolectar videos...")
@@ -193,7 +246,7 @@ async def collect_user_videos(context, username: str, max_scroll: int = MAX_SCRO
     for i in range(max_scroll):
         # Buscar enlaces a videos
         selectors = [
-            f'a[href*="/@{username}/video/"]',
+            f'a[href*="/@{username}/video/" i]',
             'div[data-e2e="user-post-item"] a',
             'div[class*="DivItemContainer"] a[href*="/video/"]',
             'a[href*="/video/"]',
@@ -211,7 +264,7 @@ async def collect_user_videos(context, username: str, max_scroll: int = MAX_SCRO
                                 href = f"https://www.tiktok.com{href}"
                             clean = href.split("?")[0]
                             if is_valid_video_url(clean):
-                                video_urls.add(clean)
+                                video_urls[clean] = None
             except:
                 pass
         
@@ -227,7 +280,12 @@ async def collect_user_videos(context, username: str, max_scroll: int = MAX_SCRO
                 break
         else:
             no_new = 0
-        
+
+        if ya_pasado_inicio(list(video_urls), start_dt, margen):
+            motivo_parada = f"la cuadrícula ya pasó de la fecha de inicio (scroll {i+1}/{max_scroll})"
+            print("   ✅ Ya se superó la fecha de inicio: no hace falta seguir")
+            break
+
         # Scroll
         await human_scroll(page)
         await asyncio.sleep(random.uniform(*SCROLL_PAUSE))
@@ -351,6 +409,7 @@ async def extract_metadata(context, url, username):
             "cover_url": video_obj.get("cover", ""),
             "hashtags": "|".join(hashtags),
             "mentions": "|".join(mentions),
+            **metadatos_ampliados(item),
             "_create_dt": create_time,
         }
     finally:
@@ -363,33 +422,41 @@ def save_results(username, rows, user_info):
     json_path = os.path.join(proj_dir, f"user_{username}_videos.json")
     csv_path = os.path.join(proj_dir, f"user_{username}_videos.csv")
     
+    # Una recaptura SUMA a lo ya capturado (JSON y CSV) en vez de sustituirlo: nunca se pierden vídeos ni datos.
+    previas = leer_filas_previas(json_path, csv_path)  # RuntimeError si hay histórico ilegible
+    rows = fusionar_filas_video(previas, rows)
+
     output = {
         "user_info": user_info,
         "videos_count": len(rows),
         "scraped_at": datetime.now().isoformat(),
         "videos": rows
     }
-    
-    with open(json_path, "w", encoding="utf-8") as f:
-        json.dump(output, f, ensure_ascii=False, indent=2, default=str)
-    
+    escribir_atomico(json_path, lambda f: json.dump(output, f, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+
     fields = ["video_id", "video_url", "video_desc", "video_fecha", "video_duracion_seg",
               "video_width", "video_height", "video_ratio", "video_likes", "video_vistas",
               "video_compartidos", "video_comentarios", "video_guardados", "username",
               "author_nickname", "author_verified", "music_id", "music_title", "music_author",
-              "cover_url", "hashtags", "mentions"]
-    
-    with open(csv_path, "w", newline="", encoding="utf-8-sig") as f:
+              "cover_url", "hashtags", "mentions"] + COLUMNAS_AMPLIADAS
+    fields = list(dict.fromkeys(fields))  # music_id está en las dos listas: una sola columna
+
+    def _csv(f):
         w = csv.DictWriter(f, fieldnames=fields, extrasaction='ignore', quoting=csv.QUOTE_NONNUMERIC)
         w.writeheader()
         w.writerows(rows)
-    
+    escribir_atomico(csv_path, _csv, newline="", encoding="utf-8-sig")
+
     print(f"\n📁 JSON: {json_path}")
     print(f"📄 CSV:  {csv_path}")
 
 
 # ------------------- MAIN -------------------
 async def main():
+    try:
+        sys.stdout.reconfigure(line_buffering=True)  # progreso en directo también con la salida redirigida
+    except Exception:
+        pass
     print("=" * 60)
     print("TikTok Scraper v4 - PERFIL DE USUARIO")
     print("Extrae todos los videos de una cuenta")
@@ -424,7 +491,9 @@ async def main():
         try:
 
             # Recolectar videos del usuario
-            video_urls, user_info = await collect_user_videos(context, username)
+            margen = int(v) if (v := cli_value("--margen-dias")) and v.isdigit() else 14
+            fechas = {}  # {video_id: createTime} leído de las respuestas de la propia página
+            video_urls, user_info = await collect_user_videos(context, username, start_dt=start_dt, margen=margen, fechas=fechas)
 
             if not video_urls:
                 print(f"\n❌ No se encontraron videos para @{username}")
@@ -433,19 +502,29 @@ async def main():
 
             print(f"\n📊 Videos encontrados: {len(video_urls)}")
 
-            # Pre-filtrar por fecha (EXACTO - calculado desde el ID)
+            # Pre-filtrar por fecha (aproximado, desde el ID; el filtro exacto es sobre createTime)
             if start_dt or end_dt:
                 filtered = []
                 skipped = 0
 
+                # La fecha del id es la de creación: un borrador/programado se publica después. Solo se descarta
+                # lo claramente fuera; el filtro exacto va luego sobre createTime (la fecha real de publicación).
+                por_api = 0
                 for url in video_urls:
                     vid = extract_video_id_from_url(url)
-                    if is_in_date_range(vid, start_dt, end_dt):
+                    real = fechas.get(str(vid))
+                    if real:  # fecha real de publicación ya conocida: no hace falta abrir el vídeo para saberla
+                        dentro = not ((start_dt and real.date() < start_dt.date()) or (end_dt and real.date() > end_dt.date()))
+                        por_api += 1
+                    else:
+                        dentro = id_posible_en_rango(vid, start_dt, end_dt, margen)
+                    if dentro:
                         filtered.append(url)
                     else:
                         skipped += 1
 
-                print(f"🗓️ Filtrado por fecha (exacto desde ID): {len(filtered)} en rango, {skipped} descartados")
+                print(f"🗓️ Filtrado previo por fecha: {len(filtered)} a revisar, {skipped} descartados "
+                      f"({por_api} con fecha real del listado, el resto por el ID con margen de {margen} días)")
                 video_urls = filtered
 
             if not video_urls:
